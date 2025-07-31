@@ -11,12 +11,12 @@ import java.util.List;
 @Data
 public class MigrationJob {
     private final String jobId;
-    private final FixedComplexMigrationTask task;
+    private final ComplexMigrationTask task;
     private final List<ObjectMetadata> objects;
     private MigrationJobStatus status;
     private MigrationResult result;
 
-    public MigrationJob(String jobId, FixedComplexMigrationTask task, List<ObjectMetadata> objects) {
+    public MigrationJob(String jobId, ComplexMigrationTask task, List<ObjectMetadata> objects) {
         this.jobId = jobId;
         this.task = task;
         this.objects = objects;

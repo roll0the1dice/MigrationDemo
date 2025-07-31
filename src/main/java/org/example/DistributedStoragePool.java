@@ -1,17 +1,20 @@
 package org.example;
 
-import java.util.*;
+
+import java.util.HashMap;
+import java.util.HashSet;
+import java.util.Map;
+import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
-import java.util.concurrent.atomic.AtomicInteger;
 
 /**
- * 分布式存储池
+ * 修复后的分布式存储池
  */
 public class DistributedStoragePool implements StoragePool {
     private final String poolId;
     private final String poolType;
     private final ClusterManager clusterManager;
-    private final Map<String, StorageNode> objectNodeMapping; // 对象到节点的映射
+    private final Map<String, StorageNode> objectNodeMapping;
     private final ReplicationStrategy replicationStrategy;
 
     public DistributedStoragePool(String poolId, ClusterManager clusterManager) {
@@ -28,18 +31,47 @@ public class DistributedStoragePool implements StoragePool {
     }
 
     @Override
+    public String getPoolType() {
+        return poolType;
+    }
+
+    @Override
+    public boolean deleteObject(String objectKey) throws Exception {
+        StorageNode node = getNodeForObject(objectKey);
+        if (node == null) {
+            throw new Exception("无法找到对象所在节点: " + objectKey);
+        }
+
+        StoragePool physicalPool = node.getPool(poolId);
+        if (physicalPool == null) {
+            throw new Exception("节点上没有找到存储池: " + poolId);
+        }
+
+        // 删除物理存储池中的对象
+        boolean success = physicalPool.deleteObject(objectKey);
+
+        if (success) {
+            // 删除成功后，从映射中移除
+            objectNodeMapping.remove(objectKey);
+            System.out.println("分布式池删除对象成功: " + objectKey + " from " + node.getNodeId());
+        }
+
+        return success;
+    }
+
+    @Override
     public byte[] readObject(String objectKey) throws Exception {
         StorageNode node = getNodeForObject(objectKey);
         if (node == null) {
             throw new Exception("无法找到对象所在节点: " + objectKey);
         }
 
-        StoragePool pool = node.getPool(poolId);
-        if (pool == null) {
+        StoragePool physicalPool = node.getPool(poolId);
+        if (physicalPool == null) {
             throw new Exception("节点上没有找到存储池: " + poolId);
         }
 
-        return pool.readObject(objectKey);
+        return physicalPool.readObject(objectKey);
     }
 
     @Override
@@ -48,16 +80,19 @@ public class DistributedStoragePool implements StoragePool {
             // 选择目标节点
             StorageNode targetNode = clusterManager.selectNodeForMigration(objectKey, poolId);
 
-            // 写入主节点
-            StoragePool pool = targetNode.getPool(poolId);
-            boolean success = pool.writeObject(objectKey, data);
+            // 获取节点上的物理存储池
+            StoragePool physicalPool = targetNode.getPool(poolId);
+            if (physicalPool == null) {
+                throw new Exception("目标节点上没有存储池: " + poolId);
+            }
+
+            // 写入物理存储池
+            boolean success = physicalPool.writeObject(objectKey, data);
 
             if (success) {
-                // 更新对象映射
+                // 更新对象映射关系
                 objectNodeMapping.put(objectKey, targetNode);
-
-                // 执行复制策略
-                replicationStrategy.replicate(objectKey, data, targetNode, clusterManager, poolId);
+                System.out.println("分布式池映射更新: " + objectKey + " -> " + targetNode.getNodeId());
             }
 
             return success;
@@ -69,17 +104,9 @@ public class DistributedStoragePool implements StoragePool {
 
     @Override
     public boolean contains(String objectKey) {
-        return objectNodeMapping.containsKey(objectKey);
-    }
-
-    @Override
-    public String getPoolType() {
-        return this.poolType;
-    }
-
-    @Override
-    public boolean deleteObject(String objectKey) throws Exception {
-        return false;
+        boolean contains = objectNodeMapping.containsKey(objectKey);
+        System.out.println("检查对象存在: " + objectKey + " -> " + contains);
+        return contains;
     }
 
     private StorageNode getNodeForObject(String objectKey) {
@@ -88,6 +115,7 @@ public class DistributedStoragePool implements StoragePool {
 
     public void setObjectNodeMapping(String objectKey, StorageNode node) {
         objectNodeMapping.put(objectKey, node);
+        System.out.println("手动设置（元数据->节点）映射: " + objectKey + " -> " + node.getNodeId());
     }
 
     /**
@@ -109,5 +137,21 @@ public class DistributedStoragePool implements StoragePool {
 
         return stats;
     }
-}
 
+    /**
+     * 获取所有映射的对象
+     */
+    public Set<String> getAllObjectKeys() {
+        return new HashSet<>(objectNodeMapping.keySet());
+    }
+
+    /**
+     * 调试：打印所有映射关系
+     */
+    public void printAllMappings() {
+        System.out.println("=== 分布式池 " + poolId + " 的映射关系 ===");
+        for (Map.Entry<String, StorageNode> entry : objectNodeMapping.entrySet()) {
+            System.out.println("  " + entry.getKey() + " -> " + entry.getValue().getNodeId());
+        }
+    }
+}

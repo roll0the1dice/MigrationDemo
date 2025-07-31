@@ -9,7 +9,7 @@ import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
 
 /**
- * 复杂多节点迁移任务
+ * 修复后的复杂多节点迁移任务
  */
 public class ComplexMigrationTask {
     private final ClusterManager clusterManager;
@@ -17,6 +17,8 @@ public class ComplexMigrationTask {
     private final String targetPoolId;
     private final String requestId;
     private final MigrationStrategy strategy;
+    private final ObjectKeyMappingManager keyMappingManager; // 新增：Key映射管理器
+    private final ComplexMigrationManager migrationManager; // 新增：迁移管理器引用
 
     // 迁移统计
     private final AtomicInteger successCount = new AtomicInteger(0);
@@ -24,12 +26,15 @@ public class ComplexMigrationTask {
     private final AtomicLong totalBytesMigrated = new AtomicLong(0);
 
     public ComplexMigrationTask(ClusterManager clusterManager, String sourcePoolId,
-                                String targetPoolId, String requestId, MigrationStrategy strategy) {
+                                String targetPoolId, String requestId, MigrationStrategy strategy,
+                                ComplexMigrationManager migrationManager) {
         this.clusterManager = clusterManager;
         this.sourcePoolId = sourcePoolId;
         this.targetPoolId = targetPoolId;
         this.requestId = requestId;
         this.strategy = strategy;
+        this.keyMappingManager = new ObjectKeyMappingManager(requestId); // 初始化Key映射管理器
+        this.migrationManager = migrationManager;
     }
 
     /**
@@ -89,7 +94,6 @@ public class ComplexMigrationTask {
      * 查找源节点
      */
     private StorageNode findSourceNode(String objectKey) {
-        // 在实际实现中，这里会查询元数据服务来找到对象所在的节点
         List<StorageNode> nodes = clusterManager.getHealthyNodes();
         for (StorageNode node : nodes) {
             StoragePool pool = node.getPool(sourcePoolId);
@@ -108,22 +112,32 @@ public class ComplexMigrationTask {
                                                      StorageNode targetNode) {
         return Mono.create(sink -> {
             try {
+                String sourceKey = metadata.getObjectKey();
+
                 // 1. 从源节点读取数据
                 StoragePool sourcePool = sourceNode.getPool(sourcePoolId);
-                byte[] data = sourcePool.readObject(metadata.getObjectKey());
+                byte[] data = sourcePool.readObject(sourceKey);
 
-                // 2. 写入目标节点
+                // 2. 生成目标key
+                String targetKey = generateTargetKey(sourceKey);
+
+                // 3. 写入目标节点
                 StoragePool targetPool = targetNode.getPool(targetPoolId);
-                boolean success = targetPool.writeObject(
-                        generateTargetKey(metadata.getObjectKey()), data);
+                boolean success = targetPool.writeObject(targetKey, data);
 
                 if (success) {
-                    // 3. 更新元数据
-                    updateObjectMetadata(metadata, targetNode);
+                    // 4. 记录key映射关系
+                    keyMappingManager.recordMapping(sourceKey, targetKey);
 
-                    // 4. 清理源数据（可选）
+                    // 5. 更新分布式存储池的映射关系
+                    updateDistributedPoolMapping(targetKey, targetNode);
+
+                    // 6. 更新元数据
+                    updateObjectMetadata(metadata, targetNode, targetKey);
+
+                    // 7. 清理源数据（可选）
                     if (strategy.shouldCleanupSource()) {
-                        cleanupSourceData(metadata.getObjectKey(), sourceNode);
+                        cleanupSourceData(sourceKey, sourceNode);
                     }
 
                     sink.success(true);
@@ -138,25 +152,12 @@ public class ComplexMigrationTask {
     }
 
     /**
-     * 更新对象元数据
+     * 更新分布式存储池的映射关系
      */
-    private void updateObjectMetadata(ObjectMetadata metadata, StorageNode targetNode) {
-        metadata.setStorageLocation(targetNode.getNodeId());
-        metadata.setMigrationTimestamp(System.currentTimeMillis());
-        metadata.setTargetPoolId(targetPoolId);
-    }
-
-    /**
-     * 清理源数据
-     */
-    private void cleanupSourceData(String objectKey, StorageNode sourceNode) {
-        try {
-            StoragePool sourcePool = sourceNode.getPool(sourcePoolId);
-            // 这里应该调用删除方法，但为了演示简化处理
-            System.out.println("清理源数据: " + objectKey + " from " + sourceNode.getNodeId());
-        } catch (Exception e) {
-            System.err.println("清理源数据失败: " + objectKey);
-        }
+    private void updateDistributedPoolMapping(String targetKey, StorageNode targetNode) {
+        // 实际调用迁移管理器来更新映射
+        migrationManager.updateDistributedPoolMapping(targetPoolId, targetKey, targetNode);
+        System.out.println("已更新分布式池映射: " + targetKey + " -> " + targetNode.getNodeId());
     }
 
     /**
@@ -164,6 +165,16 @@ public class ComplexMigrationTask {
      */
     private String generateTargetKey(String sourceKey) {
         return targetPoolId + "/" + sourceKey + "_" + requestId;
+    }
+
+    /**
+     * 更新对象元数据
+     */
+    private void updateObjectMetadata(ObjectMetadata metadata, StorageNode targetNode, String targetKey) {
+        metadata.setStorageLocation(targetNode.getNodeId());
+        metadata.setMigrationTimestamp(System.currentTimeMillis());
+        metadata.setTargetPoolId(targetPoolId);
+        metadata.setTargetObjectKey(targetKey); // 新增：记录目标key
     }
 
     /**
@@ -176,7 +187,118 @@ public class ComplexMigrationTask {
         result.setFailureCount(failureCount.get());
         result.setTotalBytesMigrated(totalBytesMigrated.get());
         result.setRequestId(requestId);
+        result.setKeyMappings(keyMappingManager.getAllMappings()); // 新增：包含key映射信息
         return result;
     }
-}
 
+    /**
+     * 获取Key映射管理器
+     */
+    public ObjectKeyMappingManager getKeyMappingManager() {
+        return keyMappingManager;
+    }
+
+    /**
+     * 清理源数据 - 实际删除对象
+     */
+    private void cleanupSourceData(String objectKey, StorageNode sourceNode) {
+        try {
+            StoragePool sourcePool = sourceNode.getPool(sourcePoolId);
+            if (sourcePool == null) {
+                System.err.println("源存储池不存在: " + sourcePoolId + " on " + sourceNode.getNodeId());
+                return;
+            }
+
+            // 检查对象是否存在
+            if (!sourcePool.contains(objectKey)) {
+                System.err.println("源对象不存在，无法删除: " + objectKey + " from " + sourceNode.getNodeId());
+                return;
+            }
+
+            // 获取对象大小用于日志
+            long objectSize = 0;
+            try {
+                byte[] data = sourcePool.readObject(objectKey);
+                objectSize = data.length;
+            } catch (Exception e) {
+                System.err.println("无法读取对象大小: " + objectKey);
+            }
+
+            // 实际删除对象
+            boolean deleted = sourcePool.deleteObject(objectKey);
+
+            if (deleted) {
+                System.out.println("✓ 成功清理源数据: " + objectKey +
+                        " from " + sourceNode.getNodeId() +
+                        " (大小: " + objectSize + " 字节)");
+
+                // 更新统计信息
+                updateCleanupStatistics(objectKey, objectSize);
+            } else {
+                System.err.println("✗ 清理源数据失败: " + objectKey + " from " + sourceNode.getNodeId());
+            }
+
+        } catch (Exception e) {
+            System.err.println("✗ 清理源数据异常: " + objectKey + " from " + sourceNode.getNodeId() +
+                    ", 错误: " + e.getMessage());
+        }
+    }
+
+    /**
+     * 更新清理统计信息
+     */
+    private void updateCleanupStatistics(String objectKey, long objectSize) {
+        // 这里可以添加清理统计的逻辑
+        // 比如记录清理的对象数量、总大小等
+        System.out.println("清理统计更新: 对象=" + objectKey + ", 大小=" + objectSize + " 字节");
+    }
+
+    /**
+     * 批量清理源数据
+     */
+    private void batchCleanupSourceData(List<String> objectKeys, StorageNode sourceNode) {
+        System.out.println("开始批量清理源数据: " + objectKeys.size() + " 个对象 from " + sourceNode.getNodeId());
+
+        int successCount = 0;
+        int failureCount = 0;
+        long totalCleanedSize = 0;
+
+        for (String objectKey : objectKeys) {
+            try {
+                StoragePool sourcePool = sourceNode.getPool(sourcePoolId);
+                if (sourcePool != null && sourcePool.contains(objectKey)) {
+                    // 获取对象大小
+                    long objectSize = 0;
+                    try {
+                        byte[] data = sourcePool.readObject(objectKey);
+                        objectSize = data.length;
+                    } catch (Exception e) {
+                        // 忽略大小获取失败
+                    }
+
+                    // 删除对象
+                    boolean deleted = sourcePool.deleteObject(objectKey);
+                    if (deleted) {
+                        successCount++;
+                        totalCleanedSize += objectSize;
+                        System.out.println("  ✓ 清理: " + objectKey + " (大小: " + objectSize + " 字节)");
+                    } else {
+                        failureCount++;
+                        System.err.println("  ✗ 清理失败: " + objectKey);
+                    }
+                } else {
+                    failureCount++;
+                    System.err.println("  ✗ 对象不存在: " + objectKey);
+                }
+            } catch (Exception e) {
+                failureCount++;
+                System.err.println("  ✗ 清理异常: " + objectKey + ", 错误: " + e.getMessage());
+            }
+        }
+
+        System.out.println("批量清理完成: 成功=" + successCount +
+                ", 失败=" + failureCount +
+                ", 总清理大小=" + totalCleanedSize + " 字节");
+    }
+
+}

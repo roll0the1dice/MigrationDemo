@@ -6,13 +6,13 @@ import java.util.*;
 /**
  * 修复后的验证逻辑
  */
-public class FixedMigrationVerification {
+public class MigrationVerification {
 
     /**
      * 验证迁移结果（使用Key映射）
      */
-    public static void verifyMigrationResult(FixedDistributedStoragePool sourcePool,
-                                             FixedDistributedStoragePool targetPool,
+    public static void verifyMigrationResult(DistributedStoragePool sourcePool,
+                                             DistributedStoragePool targetPool,
                                              List<ObjectMetadata> objects,
                                              ObjectKeyMappingManager keyMappingManager) {
         System.out.println("\n=== 迁移结果验证 ===");

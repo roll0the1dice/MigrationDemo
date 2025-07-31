@@ -1,20 +1,34 @@
 package org.example;
 
+
 import reactor.core.publisher.Mono;
-import java.util.*;
+
+import java.util.HashMap;
+import java.util.List;
+import java.util.Map;
 
 /**
- * 复杂迁移管理器
+ * 修复后的迁移管理器
  */
 public class ComplexMigrationManager {
     private final ClusterManager clusterManager;
     private final Map<String, MigrationJob> activeJobs;
     private final MigrationScheduler scheduler;
+    private final Map<String, DistributedStoragePool> distributedPools; // 新增：管理分布式池
 
     public ComplexMigrationManager(ClusterManager clusterManager) {
         this.clusterManager = clusterManager;
         this.activeJobs = new HashMap<>();
         this.scheduler = new MigrationScheduler();
+        this.distributedPools = new HashMap<>();
+    }
+
+    /**
+     * 注册分布式存储池
+     */
+    public void registerDistributedPool(String poolId, DistributedStoragePool pool) {
+        distributedPools.put(poolId, pool);
+        System.out.println("注册分布式池: " + poolId);
     }
 
     /**
@@ -23,8 +37,8 @@ public class ComplexMigrationManager {
     public MigrationJob createMigrationJob(String jobId, String sourcePoolId,
                                            String targetPoolId, List<ObjectMetadata> objects) {
         MigrationStrategy strategy = new MigrationStrategy(5, true, true, 3);
-        FixedComplexMigrationTask task = new FixedComplexMigrationTask(
-                clusterManager, sourcePoolId, targetPoolId, jobId, strategy, null);
+        ComplexMigrationTask task = new ComplexMigrationTask(
+                clusterManager, sourcePoolId, targetPoolId, jobId, strategy, this);
 
         MigrationJob job = new MigrationJob(jobId, task, objects);
         activeJobs.put(jobId, job);
@@ -32,6 +46,27 @@ public class ComplexMigrationManager {
         return job;
     }
 
+    /**
+     * 更新分布式池映射
+     */
+    public void updateDistributedPoolMapping(String poolId, String objectKey, StorageNode node) {
+        DistributedStoragePool pool = distributedPools.get(poolId);
+        if (pool != null) {
+            pool.setObjectNodeMapping(objectKey, node);
+            System.out.println("迁移管理器更新映射: " + poolId + " -> " + objectKey + " -> " + node.getNodeId());
+        } else {
+            System.err.println("未找到分布式池: " + poolId);
+        }
+    }
+
+    /**
+     * 获取分布式池（用于调试）
+     */
+    public DistributedStoragePool getDistributedPool(String poolId) {
+        return distributedPools.get(poolId);
+    }
+
+    // ... 其他方法保持不变 ...
     /**
      * 执行迁移任务
      */
@@ -70,9 +105,3 @@ public class ComplexMigrationManager {
         return Mono.just(false);
     }
 }
-
-
-
-
-
-

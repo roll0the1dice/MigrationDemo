@@ -1,22 +1,19 @@
 package org.example;
 
+import lombok.AllArgsConstructor;
+import lombok.Data;
+import lombok.NoArgsConstructor;
+
 /**
  * 存储池信息
  */
+@Data
+@NoArgsConstructor
+@AllArgsConstructor
 public class PoolInfo {
     private String poolId;
     private String poolType;
     private int objectCount;
-
-    // Getters and Setters
-    public String getPoolId() { return poolId; }
-    public void setPoolId(String poolId) { this.poolId = poolId; }
-
-    public String getPoolType() { return poolType; }
-    public void setPoolType(String poolType) { this.poolType = poolType; }
-
-    public int getObjectCount() { return objectCount; }
-    public void setObjectCount(int objectCount) { this.objectCount = objectCount; }
 
     @Override
     public String toString() {
