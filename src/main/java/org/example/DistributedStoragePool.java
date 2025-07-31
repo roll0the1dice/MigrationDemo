@@ -113,6 +113,13 @@ public class DistributedStoragePool implements StoragePool {
         return objectNodeMapping.get(objectKey);
     }
 
+    /**
+     * 获取对象分配的节点
+     */
+    public StorageNode getObjectNodeMapping(String objectKey) {
+        return objectNodeMapping.get(objectKey);
+    }
+
     public void setObjectNodeMapping(String objectKey, StorageNode node) {
         objectNodeMapping.put(objectKey, node);
         System.out.println("手动设置（元数据->节点）映射: " + objectKey + " -> " + node.getNodeId());

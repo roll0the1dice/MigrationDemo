@@ -3,7 +3,7 @@ package org.example;
 import java.util.*;
 
 /**
- * 修复后的迁移DEMO
+ * 修复后的迁移DEMO - 包含虚拟节点一致性哈希测试
  */
 public class MigrationDemo {
 
@@ -31,29 +31,29 @@ public class MigrationDemo {
         clusterManager.addNode(node2);
         clusterManager.addNode(node3);
 
-        // 5. 创建分布式存储池
+        // 6. 创建分布式存储池
         DistributedStoragePool sourcePool = new DistributedStoragePool("memory_pool_1", clusterManager);
         DistributedStoragePool targetPool = new DistributedStoragePool("memory_pool_2", clusterManager);
 
-        // 6. 在源池中写入测试数据
-        setupTestData(sourcePool, node1, node2, node3);
+        // 7. 在源池中写入测试数据
+        setupTestData(sourcePool);
 
-        // 7. 显示集群信息
+        // 8. 显示集群信息
         displayClusterInfo(clusterManager);
 
-        // 8. 创建迁移管理器并注册分布式池
+        // 9. 创建迁移管理器并注册分布式池
         ComplexMigrationManager migrationManager = new ComplexMigrationManager(clusterManager);
         migrationManager.registerDistributedPool("memory_pool_1", sourcePool);
         migrationManager.registerDistributedPool("memory_pool_2", targetPool);
 
-        // 9. 准备迁移对象
+        // 10. 准备迁移对象
         List<ObjectMetadata> objects = Arrays.asList(
                 new ObjectMetadata("object1.txt", 1024),
                 new ObjectMetadata("object2.txt", 2048),
                 new ObjectMetadata("object3.txt", 3072)
         );
 
-        // 10. 创建并执行迁移任务
+        // 11. 创建并执行迁移任务
         String jobId = "migration_job_" + System.currentTimeMillis();
         MigrationJob job = migrationManager.createMigrationJob(jobId, "memory_pool_1", "memory_pool_2", objects);
 
@@ -91,26 +91,37 @@ public class MigrationDemo {
         }
     }
 
-    private static void setupTestData(DistributedStoragePool pool,
-                                      StorageNode... nodes) {
-        try {
-            // 在不同节点上写入元数据
-            //  metadata -- Node
-            pool.setObjectNodeMapping("object1.txt", nodes[0]);
-            pool.setObjectNodeMapping("object2.txt", nodes[1]);
-            pool.setObjectNodeMapping("object3.txt", nodes[2]);
-            pool.setObjectNodeMapping("object4.txt", nodes[0]);
-            pool.setObjectNodeMapping("object5.txt", nodes[1]);
 
-            // 写入数据
-            // 实际数据落盘
-            pool.writeObject("object1.txt", "节点1上的对象1内容".getBytes());
-            pool.writeObject("object2.txt", "节点2上的对象2内容".getBytes());
-            pool.writeObject("object3.txt", "节点3上的对象3内容".getBytes());
-            pool.writeObject("object4.txt", "节点1上的对象4内容".getBytes());
-            pool.writeObject("object5.txt", "节点2上的对象5内容".getBytes());
+
+    private static void setupTestData(DistributedStoragePool pool) {
+        try {
+            // 定义要写入的对象
+            String[] objectKeys = {"object1.txt", "object2.txt", "object3.txt", "object4.txt", "object5.txt"};
+            String[] objectContents = {
+                "节点1上的对象1内容",
+                "节点2上的对象2内容", 
+                "节点3上的对象3内容",
+                "节点1上的对象4内容",
+                "节点2上的对象5内容"
+            };
+
+            // 通过一致性哈希自动选择节点并写入数据
+            for (int i = 0; i < objectKeys.length; i++) {
+                String objectKey = objectKeys[i];
+                String content = objectContents[i];
+                
+                // 使用分布式存储池的writeObject方法，它会自动通过一致性哈希选择节点
+                boolean success = pool.writeObject(objectKey, content.getBytes());
+                
+                if (success) {
+                    System.out.println("成功写入对象: " + objectKey + " (内容: " + content + ")");
+                } else {
+                    System.err.println("写入对象失败: " + objectKey);
+                }
+            }
 
         } catch (Exception e) {
+            System.err.println("设置测试数据时发生错误: " + e.getMessage());
             e.printStackTrace();
         }
     }
