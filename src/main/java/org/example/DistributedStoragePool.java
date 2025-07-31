@@ -6,6 +6,7 @@ import java.util.HashSet;
 import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.CompletableFuture;
 
 /**
  * 修复后的分布式存储池
@@ -14,7 +15,7 @@ public class DistributedStoragePool implements StoragePool {
     private final String poolId;
     private final String poolType;
     private final ClusterManager clusterManager;
-    private final Map<String, StorageNode> objectNodeMapping;
+    private final Map<String, StorageNodeAdapter> objectNodeMapping;
     private final ReplicationStrategy replicationStrategy;
 
     public DistributedStoragePool(String poolId, ClusterManager clusterManager) {
@@ -37,7 +38,7 @@ public class DistributedStoragePool implements StoragePool {
 
     @Override
     public boolean deleteObject(String objectKey) throws Exception {
-        StorageNode node = getNodeForObject(objectKey);
+        StorageNodeAdapter node = getNodeForObject(objectKey);
         if (node == null) {
             throw new Exception("无法找到对象所在节点: " + objectKey);
         }
@@ -61,7 +62,7 @@ public class DistributedStoragePool implements StoragePool {
 
     @Override
     public byte[] readObject(String objectKey) throws Exception {
-        StorageNode node = getNodeForObject(objectKey);
+        StorageNodeAdapter node = getNodeForObject(objectKey);
         if (node == null) {
             throw new Exception("无法找到对象所在节点: " + objectKey);
         }
@@ -78,7 +79,7 @@ public class DistributedStoragePool implements StoragePool {
     public boolean writeObject(String objectKey, byte[] data) {
         try {
             // 选择目标节点
-            StorageNode targetNode = clusterManager.selectNodeForMigration(objectKey, poolId);
+            StorageNodeAdapter targetNode = clusterManager.selectNodeForMigration(objectKey, poolId, null);
 
             // 获取节点上的物理存储池
             StoragePool physicalPool = targetNode.getPool(poolId);
@@ -93,12 +94,43 @@ public class DistributedStoragePool implements StoragePool {
                 // 更新对象映射关系
                 objectNodeMapping.put(objectKey, targetNode);
                 System.out.println("分布式池映射更新: " + objectKey + " -> " + targetNode.getNodeId());
+                
+                // 执行多副本复制
+                executeReplication(objectKey, data, targetNode);
             }
 
             return success;
         } catch (Exception e) {
             e.printStackTrace();
             return false;
+        }
+    }
+    
+    /**
+     * 执行多副本复制
+     */
+    private void executeReplication(String objectKey, byte[] data, StorageNodeAdapter primaryNode) {
+        try {
+            // 使用复制策略进行多副本复制
+            CompletableFuture<ReplicationStrategy.ReplicationResult> replicationFuture = 
+                replicationStrategy.replicate(objectKey, data, primaryNode, clusterManager, poolId);
+            
+            replicationFuture.thenAccept(result -> {
+                if (result.isSuccess()) {
+                    System.out.println("✓ 多副本复制成功: " + objectKey + 
+                                     " (成功副本: " + result.getSuccessfulReplicas() + "/" + result.getTotalReplicas() + 
+                                     ", 耗时: " + result.getReplicationTime() + "ms)");
+                } else {
+                    System.err.println("✗ 多副本复制失败: " + objectKey + 
+                                     " (成功副本: " + result.getSuccessfulReplicas() + "/" + result.getTotalReplicas() + 
+                                     ", 失败节点: " + result.getFailedNodes() + ")");
+                }
+            }).exceptionally(throwable -> {
+                System.err.println("✗ 多副本复制异常: " + objectKey + ", 错误: " + throwable.getMessage());
+                return null;
+            });
+        } catch (Exception e) {
+            System.err.println("✗ 启动多副本复制失败: " + objectKey + ", 错误: " + e.getMessage());
         }
     }
 
@@ -109,20 +141,20 @@ public class DistributedStoragePool implements StoragePool {
         return contains;
     }
 
-    private StorageNode getNodeForObject(String objectKey) {
+    private StorageNodeAdapter getNodeForObject(String objectKey) {
         return objectNodeMapping.get(objectKey);
     }
 
     /**
      * 获取对象分配的节点
      */
-    public StorageNode getObjectNodeMapping(String objectKey) {
+    public StorageNodeAdapter getObjectNodeMapping(String objectKey) {
         return objectNodeMapping.get(objectKey);
     }
 
-    public void setObjectNodeMapping(String objectKey, StorageNode node) {
+    public void setObjectNodeMapping(String objectKey, StorageNodeAdapter node) {
         objectNodeMapping.put(objectKey, node);
-        System.out.println("手动设置（元数据->节点）映射: " + objectKey + " -> " + node.getNodeId());
+        System.out.println("（元数据->节点）映射: " + objectKey + " -> " + node.getNodeId());
     }
 
     /**
@@ -136,7 +168,7 @@ public class DistributedStoragePool implements StoragePool {
 
         // 统计各节点上的对象分布
         Map<String, Integer> nodeDistribution = new HashMap<>();
-        for (StorageNode node : objectNodeMapping.values()) {
+        for (StorageNodeAdapter node : objectNodeMapping.values()) {
             String nodeId = node.getNodeId();
             nodeDistribution.put(nodeId, nodeDistribution.getOrDefault(nodeId, 0) + 1);
         }
@@ -157,7 +189,7 @@ public class DistributedStoragePool implements StoragePool {
      */
     public void printAllMappings() {
         System.out.println("=== 分布式池 " + poolId + " 的映射关系 ===");
-        for (Map.Entry<String, StorageNode> entry : objectNodeMapping.entrySet()) {
+        for (Map.Entry<String, StorageNodeAdapter> entry : objectNodeMapping.entrySet()) {
             System.out.println("  " + entry.getKey() + " -> " + entry.getValue().getNodeId());
         }
     }

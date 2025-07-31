@@ -49,7 +49,7 @@ public class ComplexMigrationManager {
     /**
      * 更新分布式池映射
      */
-    public void updateDistributedPoolMapping(String poolId, String objectKey, StorageNode node) {
+    public void updateDistributedPoolMapping(String poolId, String objectKey, StorageNodeAdapter node) {
         DistributedStoragePool pool = distributedPools.get(poolId);
         if (pool != null) {
             pool.setObjectNodeMapping(objectKey, node);

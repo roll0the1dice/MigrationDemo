@@ -55,15 +55,15 @@ public class ComplexMigrationTask {
         return Mono.create(sink -> {
             try {
                 // 1. 查找源节点
-                StorageNode sourceNode = findSourceNode(metadata.getObjectKey());
+                StorageNodeAdapter sourceNode = findSourceNode(metadata.getObjectKey());
                 if (sourceNode == null) {
                     sink.error(new RuntimeException("无法找到源节点: " + metadata.getObjectKey()));
                     return;
                 }
 
                 // 2. 选择目标节点
-                StorageNode targetNode = clusterManager.selectNodeForMigration(
-                        metadata.getObjectKey(), targetPoolId);
+                StorageNodeAdapter targetNode = clusterManager.selectNodeForMigration(
+                        metadata.getObjectKey(), targetPoolId, Collections.singletonList(sourceNode));
 
                 // 3. 执行节点间迁移
                 performNodeToNodeMigration(metadata, sourceNode, targetNode)
@@ -93,9 +93,9 @@ public class ComplexMigrationTask {
     /**
      * 查找源节点
      */
-    private StorageNode findSourceNode(String objectKey) {
-        List<StorageNode> nodes = clusterManager.getHealthyNodes();
-        for (StorageNode node : nodes) {
+    private StorageNodeAdapter findSourceNode(String objectKey) {
+        List<StorageNodeAdapter> nodes = clusterManager.getHealthyNodes();
+        for (StorageNodeAdapter node : nodes) {
             StoragePool pool = node.getPool(sourcePoolId);
             if (pool != null && pool.contains(objectKey)) {
                 return node;
@@ -108,8 +108,8 @@ public class ComplexMigrationTask {
      * 执行节点间迁移
      */
     private Mono<Boolean> performNodeToNodeMigration(ObjectMetadata metadata,
-                                                     StorageNode sourceNode,
-                                                     StorageNode targetNode) {
+                                                     StorageNodeAdapter sourceNode,
+                                                     StorageNodeAdapter targetNode) {
         return Mono.create(sink -> {
             try {
                 String sourceKey = metadata.getObjectKey();
@@ -154,7 +154,7 @@ public class ComplexMigrationTask {
     /**
      * 更新分布式存储池的映射关系
      */
-    private void updateDistributedPoolMapping(String targetKey, StorageNode targetNode) {
+    private void updateDistributedPoolMapping(String targetKey, StorageNodeAdapter targetNode) {
         // 实际调用迁移管理器来更新映射
         migrationManager.updateDistributedPoolMapping(targetPoolId, targetKey, targetNode);
         System.out.println("已更新分布式池映射: " + targetKey + " -> " + targetNode.getNodeId());
@@ -170,7 +170,7 @@ public class ComplexMigrationTask {
     /**
      * 更新对象元数据
      */
-    private void updateObjectMetadata(ObjectMetadata metadata, StorageNode targetNode, String targetKey) {
+    private void updateObjectMetadata(ObjectMetadata metadata, StorageNodeAdapter targetNode, String targetKey) {
         metadata.setStorageLocation(targetNode.getNodeId());
         metadata.setMigrationTimestamp(System.currentTimeMillis());
         metadata.setTargetPoolId(targetPoolId);
@@ -201,7 +201,7 @@ public class ComplexMigrationTask {
     /**
      * 清理源数据 - 实际删除对象
      */
-    private void cleanupSourceData(String objectKey, StorageNode sourceNode) {
+    private void cleanupSourceData(String objectKey, StorageNodeAdapter sourceNode) {
         try {
             StoragePool sourcePool = sourceNode.getPool(sourcePoolId);
             if (sourcePool == null) {
@@ -256,7 +256,7 @@ public class ComplexMigrationTask {
     /**
      * 批量清理源数据
      */
-    private void batchCleanupSourceData(List<String> objectKeys, StorageNode sourceNode) {
+    private void batchCleanupSourceData(List<String> objectKeys, StorageNodeAdapter sourceNode) {
         System.out.println("开始批量清理源数据: " + objectKeys.size() + " 个对象 from " + sourceNode.getNodeId());
 
         int successCount = 0;

@@ -1,35 +1,35 @@
 package org.example;
 
+import io.vertx.core.Vertx;
+
 import java.util.*;
 
 /**
- * 修复后的迁移DEMO - 包含虚拟节点一致性哈希测试
+ * 修复后的迁移DEMO - 包含虚拟节点一致性哈希测试和Verticle-based节点
  */
 public class MigrationDemo {
 
     public static void main(String[] args) {
-        // 1. 创建集群管理器
-        ClusterManager clusterManager = new ClusterManager();
+        // 1. 创建Vertx实例
+        Vertx vertx = Vertx.vertx();
+        
+        // 2. 创建集群管理器
+        ClusterManager clusterManager = new ClusterManager(vertx);
 
-        // 2. 创建多个存储节点
-        StorageNode node1 = new StorageNode("node1", "192.168.1.10", 8080);
-        StorageNode node2 = new StorageNode("node2", "192.168.1.11", 8080);
-        StorageNode node3 = new StorageNode("node3", "192.168.1.12", 8080);
+        // 3. 创建多个Verticle-based存储节点
+        StorageNodeAdapter node1 = clusterManager.createAndAddNodeSync("node1", "192.168.1.10", 8080);
+        StorageNodeAdapter node2 = clusterManager.createAndAddNodeSync("node2", "192.168.1.11", 8080);
+        StorageNodeAdapter node3 = clusterManager.createAndAddNodeSync("node3", "192.168.1.12", 8080);
 
-        // 3. 为每个节点添加物理存储池
-        node1.addPool(new MemoryStoragePool("memory_pool_1"));
-        node1.addPool(new MemoryStoragePool("memory_pool_2"));
+        // 4. 为每个节点添加物理存储池
+        node1.addPool("memory_pool_1", "MEMORY");
+        node1.addPool("memory_pool_2", "MEMORY");
 
-        node2.addPool(new MemoryStoragePool("memory_pool_1"));
-        node2.addPool(new MemoryStoragePool("memory_pool_2"));
+        node2.addPool("memory_pool_1", "MEMORY");
+        node2.addPool("memory_pool_2", "MEMORY");
 
-        node3.addPool(new MemoryStoragePool("memory_pool_1"));
-        node3.addPool(new MemoryStoragePool("memory_pool_2"));
-
-        // 4. 将节点添加到集群
-        clusterManager.addNode(node1);
-        clusterManager.addNode(node2);
-        clusterManager.addNode(node3);
+        node3.addPool("memory_pool_1", "MEMORY");
+        node3.addPool("memory_pool_2", "MEMORY");
 
         // 6. 创建分布式存储池
         DistributedStoragePool sourcePool = new DistributedStoragePool("memory_pool_1", clusterManager);
@@ -88,10 +88,74 @@ public class MigrationDemo {
             Thread.sleep(3000);
         } catch (InterruptedException e) {
             Thread.currentThread().interrupt();
+        } finally {
+            // 清理资源
+            clusterManager.close();
+            vertx.close();
         }
     }
 
+    /**
+     * 测试虚拟节点一致性哈希算法
+     */
+    private static void testVirtualNodeConsistentHash(ClusterManager clusterManager) {
+        System.out.println("\n=== 测试虚拟节点一致性哈希算法 ===");
+        
+        LoadBalancer loadBalancer = new LoadBalancer();
+        List<StorageNodeAdapter> nodes = clusterManager.getHealthyNodes();
+        
+        // 生成测试对象列表
+        List<String> testObjects = generateTestObjects(1000);
+        
+        // 测试负载分布
+        loadBalancer.printDistribution(nodes, testObjects);
+        
+        // 测试节点选择的一致性
+        testConsistency(loadBalancer, nodes, testObjects);
+        
+        System.out.println("=== 虚拟节点一致性哈希测试完成 ===\n");
+    }
 
+    /**
+     * 生成测试对象列表
+     */
+    private static List<String> generateTestObjects(int count) {
+        List<String> objects = new ArrayList<>();
+        for (int i = 0; i < count; i++) {
+            objects.add("test_object_" + i + "_" + System.currentTimeMillis());
+        }
+        return objects;
+    }
+
+    /**
+     * 测试一致性哈希的一致性
+     */
+    private static void testConsistency(LoadBalancer loadBalancer, List<StorageNodeAdapter> nodes, List<String> testObjects) {
+        System.out.println("测试一致性哈希的一致性...");
+        
+        // 记录第一次的对象分布
+        Map<String, String> firstDistribution = new HashMap<>();
+        for (String objectKey : testObjects.subList(0, 10)) { // 测试前10个对象
+            StorageNodeAdapter selectedNode = loadBalancer.selectNode(nodes, objectKey, "memory_pool_1");
+            firstDistribution.put(objectKey, selectedNode.getNodeId());
+        }
+        
+        // 再次选择相同的对象，验证一致性
+        boolean isConsistent = true;
+        for (String objectKey : firstDistribution.keySet()) {
+            StorageNodeAdapter selectedNode = loadBalancer.selectNode(nodes, objectKey, "memory_pool_1");
+            if (!selectedNode.getNodeId().equals(firstDistribution.get(objectKey))) {
+                isConsistent = false;
+                System.out.println("一致性测试失败: " + objectKey + 
+                                 " 第一次分配到 " + firstDistribution.get(objectKey) + 
+                                 "，第二次分配到 " + selectedNode.getNodeId());
+            }
+        }
+        
+        if (isConsistent) {
+            System.out.println("一致性测试通过: 相同对象总是分配到相同节点");
+        }
+    }
 
     private static void setupTestData(DistributedStoragePool pool) {
         try {
@@ -132,9 +196,9 @@ public class MigrationDemo {
     private static void displayClusterInfo(ClusterManager clusterManager) {
         System.out.println("\n=== 集群信息 ===");
 
-        for (StorageNode node : clusterManager.getHealthyNodes()) {
+        for (StorageNodeAdapter node : clusterManager.getHealthyNodes()) {
             System.out.println("节点: " + node.getNodeId() + " (" + node.getHost() + ":" + node.getPort() + ")");
-            System.out.println("  状态: " + node.getStatus());
+            System.out.println("  状态: " + node.getStatus().toString());
             System.out.println("  健康: " + node.isHealthy());
 
             List<PoolInfo> poolInfoList = node.getPoolInfo();
@@ -146,6 +210,4 @@ public class MigrationDemo {
             System.out.println();
         }
     }
-
-    // setupTestData 和 displayClusterInfo 方法保持不变...
 }

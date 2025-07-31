@@ -10,6 +10,7 @@ import java.util.concurrent.ConcurrentHashMap;
 class MemoryStoragePool implements StoragePool {
     private final String poolId;
     private final Map<String, byte[]> storage = new ConcurrentHashMap<>();
+    private final Map<String, byte[]> storageBackup = new ConcurrentHashMap<>();
 
     public MemoryStoragePool(String poolId) {
         this.poolId = poolId;
@@ -22,7 +23,7 @@ class MemoryStoragePool implements StoragePool {
 
     @Override
     public byte[] readObject(String objectKey) throws Exception {
-        byte[] data = storage.get(objectKey);
+        byte[] data = storageBackup.get(objectKey);
         if (data == null) {
             throw new Exception("对象不存在: " + objectKey);
         }
@@ -33,6 +34,7 @@ class MemoryStoragePool implements StoragePool {
     public boolean writeObject(String objectKey, byte[] data) {
         try {
             storage.put(objectKey, data);
+            storageBackup.put(objectKey, data);
             return true;
         } catch (Exception e) {
             return false;
@@ -55,7 +57,7 @@ class MemoryStoragePool implements StoragePool {
             throw new Exception("对象不存在，无法删除: " + objectKey);
         }
 
-        byte[] removedData = storage.get(objectKey);
+        byte[] removedData = storage.remove(objectKey);
         if (removedData != null) {
             System.out.println("成功删除对象: " + objectKey + " (大小: " + removedData.length + " 字节)");
             return true;
