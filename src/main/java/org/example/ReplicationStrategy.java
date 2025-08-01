@@ -1,10 +1,16 @@
 package org.example;
 
 import lombok.Getter;
+import io.reactivex.processors.UnicastProcessor;
 
+import java.io.ByteArrayInputStream;
+import java.io.ByteArrayOutputStream;
+import java.io.IOException;
 import java.util.*;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
 import java.util.stream.Collectors;
 
 /**
@@ -42,6 +48,11 @@ public class ReplicationStrategy {
      * 副本状态跟踪
      */
     private final Map<String, ReplicaInfo> replicaInfoMap;
+    
+    /**
+     * 索引管理器
+     */
+    private final ChunkIndexManager indexManager;
     
     /**
      * 一致性级别枚举
@@ -169,10 +180,11 @@ public class ReplicationStrategy {
         this.asyncReplication = asyncReplication;
         this.replicaSelectionStrategy = replicaSelectionStrategy;
         this.replicaInfoMap = new ConcurrentHashMap<>();
+        this.indexManager = new ChunkIndexManager();
     }
     
     /**
-     * 执行复制操作 - 使用一致性哈希选择多个副本节点
+     * 执行复制操作 - 使用一致性哈希选择多个副本节点，支持数据分块处理
      */
     public CompletableFuture<ReplicationResult> replicate(String objectKey, byte[] data,
                                                          ClusterManager clusterManager, String poolId) {
@@ -211,49 +223,8 @@ public class ReplicationStrategy {
                 ReplicaInfo replicaInfo = new ReplicaInfo(objectKey, replicaNodeIds);
                 replicaInfoMap.put(objectKey, replicaInfo);
                 
-                // 4. 执行复制 - 所有副本同时写入
-                List<CompletableFuture<Boolean>> replicationFutures = new ArrayList<>();
-                
-                for (StorageNodeAdapter replicaNode : replicaNodes) {
-                    replicationFutures.add(writeToNode(replicaNode, objectKey, data, poolId));
-                }
-                
-                // 5. 等待复制完成
-                CompletableFuture<Void> allReplications = CompletableFuture.allOf(
-                    replicationFutures.toArray(new CompletableFuture[0])
-                );
-                
-                // 6. 收集结果
-                List<Boolean> results = replicationFutures.stream()
-                    .map(CompletableFuture::join)
-                    .collect(Collectors.toList());
-                
-                // 7. 计算成功数量
-                int successfulReplicas = (int) results.stream().filter(Boolean::booleanValue).count();
-                int totalReplicas = results.size();
-
-                // 8. 检查一致性要求
-                boolean success = checkConsistency(successfulReplicas, totalReplicas, writeConsistencyLevel);
-                
-                // 9. 更新副本状态
-                updateReplicaStatus(replicaInfo, results, replicaNodes);
-                
-                long replicationTime = System.currentTimeMillis() - startTime;
-                
-                // 10. 收集失败的节点
-                List<String> failedNodes = new ArrayList<>();
-                for (int i = 0; i < results.size(); i++) {
-                    if (!results.get(i)) {
-                        failedNodes.add(replicaNodes.get(i).getNodeId());
-                    }
-                }
-                
-                System.out.println("复制完成 - 成功: " + success + 
-                                 ", 成功副本数: " + successfulReplicas + "/" + totalReplicas +
-                                 ", 耗时: " + replicationTime + "ms");
-                
-                return new ReplicationResult(success, successfulReplicas, totalReplicas, 
-                                           failedNodes, replicationTime);
+                // 4. 使用分块处理进行复制
+                return replicateWithChunking(replicaNodes, objectKey, data, poolId, replicaInfo, startTime);
                 
             } catch (Exception e) {
                 System.err.println("复制过程中发生异常: " + e.getMessage());
@@ -262,6 +233,151 @@ public class ReplicationStrategy {
                                            System.currentTimeMillis() - startTime);
             }
         });
+    }
+
+    /**
+     * 使用分块处理进行复制
+     */
+    private ReplicationResult replicateWithChunking(List<StorageNodeAdapter> replicaNodes, 
+                                                   String objectKey, byte[] data, String poolId,
+                                                   ReplicaInfo replicaInfo, long startTime) {
+        try {
+            // 配置分块参数
+            int k = replicaNodes.size();  // 副本数量
+            int m = 0;  // 校验块数量（副本模式为0）
+            int packageSize = 128 * 1024;  // 128KB 分块大小
+            
+            System.out.println("使用分块复制 - 副本数: " + k + ", 分块大小: " + packageSize + " bytes");
+            
+            // 计算总数据块数
+            int totalChunks = (int) Math.ceil((double) data.length / packageSize);
+            
+            // 创建对象索引
+            ChunkIndexManager.ObjectIndexInfo objectIndex = indexManager.createObjectIndex(objectKey, totalChunks);
+            
+            // 创建副本编码器
+            ReplicaEncoder encoder = new ReplicaEncoder(k, m, packageSize);
+            
+            // 创建副本数据接收器
+            List<ReplicaDataReceiver> receivers = new ArrayList<>();
+            for (StorageNodeAdapter node : replicaNodes) {
+                receivers.add(new ReplicaDataReceiver(node.getNodeId()));
+            }
+            
+            // 执行分块复制过程
+            CountDownLatch latch = new CountDownLatch(k);
+            
+            // 写入数据到编码器
+            encoder.put(data);
+            encoder.complete();
+            
+            // 获取编码后的数据流
+            UnicastProcessor<byte[]>[] dataFluxes = encoder.data();
+            
+            // 将数据分发到各个副本节点
+            for (int i = 0; i < k; i++) {
+                final int nodeIndex = i;
+                final StorageNodeAdapter node = replicaNodes.get(i);
+                final ReplicaDataReceiver receiver = receivers.get(i);
+                
+                dataFluxes[i].subscribe(
+                    chunkData -> {
+                        // 接收数据块
+                        receiver.receiveData(chunkData);
+                        
+                        // 获取当前数据块索引
+                        int chunkIndex = receiver.getReceivedPackages().size() - 1;
+                        String chunkKey = indexManager.generateChunkKey(objectKey, chunkIndex);
+                        
+                        // 同时写入到实际的存储节点
+                        try {
+                            node.writeObjectAsync(node.getNodeId(), poolId, chunkKey, chunkData)
+                                .thenAccept(success -> {
+                                    if (success) {
+                                        System.out.println("✓ 副本节点 " + node.getNodeId() + " 写入数据块成功: " + chunkKey);
+                                        
+                                        // 添加到索引管理器
+                                        indexManager.addChunkInfo(objectKey, chunkIndex, chunkData.length, chunkKey, node.getNodeId());
+                                    } else {
+                                        System.err.println("✗ 副本节点 " + node.getNodeId() + " 写入数据块失败: " + chunkKey);
+                                    }
+                                })
+                                .exceptionally(throwable -> {
+                                    System.err.println("✗ 副本节点 " + node.getNodeId() + " 写入数据块异常: " + throwable.getMessage());
+                                    return null;
+                                });
+                        } catch (Exception e) {
+                            System.err.println("副本节点 " + node.getNodeId() + " 写入数据块异常: " + e.getMessage());
+                        }
+                    },
+                    error -> {
+                        System.err.println("副本节点 " + node.getNodeId() + " 接收数据失败: " + error.getMessage());
+                        latch.countDown();
+                    },
+                    () -> {
+                        System.out.println("副本节点 " + node.getNodeId() + " 接收完成");
+                        latch.countDown();
+                    }
+                );
+            }
+            
+            // 等待所有副本节点完成
+            boolean completed = latch.await(30, TimeUnit.SECONDS);
+            
+            if (!completed) {
+                System.err.println("复制超时");
+                return new ReplicationResult(false, 0, replicaNodes.size(), 
+                                           replicaNodes.stream().map(StorageNodeAdapter::getNodeId).collect(Collectors.toList()),
+                                           System.currentTimeMillis() - startTime);
+            }
+            
+            // 验证复制结果
+            int successfulReplicas = 0;
+            List<String> failedNodes = new ArrayList<>();
+            
+            for (int i = 0; i < replicaNodes.size(); i++) {
+                ReplicaDataReceiver receiver = receivers.get(i);
+                StorageNodeAdapter node = replicaNodes.get(i);
+                
+                if (receiver.isHealthy() && receiver.getData().length == data.length) {
+                    successfulReplicas++;
+                    replicaInfo.updateReplicaStatus(node.getNodeId(), ReplicaStatus.ACTIVE);
+                } else {
+                    failedNodes.add(node.getNodeId());
+                    replicaInfo.updateReplicaStatus(node.getNodeId(), ReplicaStatus.FAILED);
+                }
+            }
+            
+            // 检查一致性要求
+            boolean success = checkConsistency(successfulReplicas, replicaNodes.size(), writeConsistencyLevel);
+            
+            long replicationTime = System.currentTimeMillis() - startTime;
+            
+            System.out.println("分块复制完成 - 成功: " + success + 
+                             ", 成功副本数: " + successfulReplicas + "/" + replicaNodes.size() +
+                             ", 耗时: " + replicationTime + "ms");
+            
+            // 验证索引一致性
+            ChunkIndexManager.IndexValidationResult validation = indexManager.validateIndex(objectKey);
+            System.out.println("索引验证结果:");
+            System.out.println(validation.toString());
+            
+            // 如果索引有问题，尝试自动修复
+            if (!validation.isValid()) {
+                System.out.println("检测到索引问题，尝试自动修复...");
+                indexManager.autoRepairIndex(objectKey);
+            }
+            
+            return new ReplicationResult(success, successfulReplicas, replicaNodes.size(), 
+                                       failedNodes, replicationTime);
+            
+        } catch (Exception e) {
+            System.err.println("分块复制过程中发生异常: " + e.getMessage());
+            e.printStackTrace();
+            return new ReplicationResult(false, 0, replicaNodes.size(), 
+                                       replicaNodes.stream().map(StorageNodeAdapter::getNodeId).collect(Collectors.toList()),
+                                       System.currentTimeMillis() - startTime);
+        }
     }
     
     /**
@@ -366,7 +482,7 @@ public class ReplicationStrategy {
     }
     
     /**
-     * 修复副本 - 从任意活跃副本修复
+     * 修复副本 - 从任意活跃副本修复，支持分块恢复
      */
     public CompletableFuture<Boolean> repairReplica(String objectKey, StorageNodeAdapter failedNode,
                                                    ClusterManager clusterManager, String poolId) {
@@ -381,34 +497,161 @@ public class ReplicationStrategy {
             return CompletableFuture.completedFuture(false);
         }
         
-        // 随机选择一个活跃副本作为源
-        Collections.shuffle(activeReplicas);
-        StorageNodeAdapter sourceNode = activeReplicas.get(0);
+        // 过滤出故障节点，然后随机选择一个活跃副本作为源
+        List<StorageNodeAdapter> healthyActiveReplicas = activeReplicas.stream()
+            .filter(StorageNodeAdapter::isHealthy)
+            .collect(Collectors.toList());
+        if (healthyActiveReplicas.isEmpty()) {
+            return CompletableFuture.completedFuture(false);
+        }
+        Collections.shuffle(healthyActiveReplicas);
+        StorageNodeAdapter sourceNode = healthyActiveReplicas.get(0);
         
         System.out.println("从副本 " + sourceNode.getNodeId() + " 修复副本 " + failedNode.getNodeId());
         
-        // 使用StorageNodeAdapter的异步方法进行修复
-        return sourceNode.readObjectAsync(sourceNode.getNodeId(), poolId, objectKey)
-            .thenCompose(data -> {
-                String targetKey = objectKey + "_replica_" + failedNode.getNodeId();
-                return failedNode.writeObjectAsync(failedNode.getNodeId(), poolId, targetKey, data);
-            })
-            .thenApply(success -> {
-                if (success) {
-                    replicaInfo.updateReplicaStatus(failedNode.getNodeId(), ReplicaStatus.ACTIVE);
-                    System.out.println("✓ 副本修复成功: " + objectKey + " -> " + failedNode.getNodeId());
-                } else {
-                    replicaInfo.updateReplicaStatus(failedNode.getNodeId(), ReplicaStatus.FAILED);
-                    System.err.println("✗ 副本修复失败: " + objectKey + " -> " + failedNode.getNodeId());
-                }
-                return success;
-            })
-            .exceptionally(throwable -> {
-                System.err.println("✗ 副本修复异常: " + objectKey + " -> " + failedNode.getNodeId() + 
-                                 ", 错误: " + throwable.getMessage());
-                replicaInfo.updateReplicaStatus(failedNode.getNodeId(), ReplicaStatus.FAILED);
+        return CompletableFuture.supplyAsync(() -> {
+            try {
+                // 使用分块恢复
+                return repairReplicaWithChunking(objectKey, failedNode, sourceNode, poolId, replicaInfo);
+            } catch (Exception e) {
+                System.err.println("分块恢复过程中发生异常: " + e.getMessage());
+                e.printStackTrace();
                 return false;
-            });
+            }
+        });
+    }
+
+    /**
+     * 使用分块处理修复副本
+     */
+    private boolean repairReplicaWithChunking(String objectKey, StorageNodeAdapter failedNode, 
+                                            StorageNodeAdapter sourceNode, String poolId, 
+                                            ReplicaInfo replicaInfo) {
+        try {
+            // 配置分块参数
+            int packageSize = 128 * 1024;  // 128KB 分块大小
+            
+            System.out.println("使用分块恢复 - 分块大小: " + packageSize + " bytes");
+            System.out.println("从源节点 " + sourceNode.getNodeId() + " 恢复数据到节点 " + failedNode.getNodeId());
+            
+            // 从索引管理器获取数据块总数
+            ChunkIndexManager.ObjectIndexInfo objectIndex = indexManager.getObjectIndex(objectKey);
+            int totalChunks = objectIndex != null ? objectIndex.getTotalChunks() : 0;
+            
+            if (totalChunks == 0) {
+                System.err.println("无法获取对象索引信息: " + objectKey);
+                return false;
+            }
+            
+            // 从源节点读取所有数据块
+            List<byte[]> dataChunks = new ArrayList<>();
+            
+            for (int chunkIndex = 0; chunkIndex < totalChunks; chunkIndex++) {
+                String chunkKey = objectKey + "_chunk_" + chunkIndex;
+                try {
+                    System.out.println("尝试读取数据块: " + chunkKey);
+                    byte[] chunkData = sourceNode.readObjectAsync(sourceNode.getNodeId(), poolId, chunkKey).get();
+                    if (chunkData != null && chunkData.length > 0) {
+                        dataChunks.add(chunkData);
+                        System.out.println("从源节点读取数据块 " + chunkIndex + ", 大小: " + chunkData.length + " bytes");
+                    } else {
+                        System.err.println("数据块 " + chunkIndex + " 为空");
+                    }
+                } catch (Exception e) {
+                    System.err.println("读取数据块 " + chunkIndex + " 异常: " + e.getMessage());
+                }
+            }
+            
+            if (dataChunks.isEmpty()) {
+                System.err.println("没有找到可恢复的数据块");
+                System.err.println("请检查源节点 " + sourceNode.getNodeId() + " 是否包含对象 " + objectKey + " 的数据块");
+                return false;
+            }
+            
+            // 合并所有数据块
+            ByteArrayOutputStream mergedData = new ByteArrayOutputStream();
+            for (byte[] chunk : dataChunks) {
+                mergedData.write(chunk);
+            }
+            byte[] originalData = mergedData.toByteArray();
+            
+            System.out.println("合并数据完成，总大小: " + originalData.length + " bytes");
+            
+            // 创建副本编码器进行恢复
+            ReplicaEncoder recoveryEncoder = new ReplicaEncoder(1, 0, packageSize);
+            ReplicaDataReceiver recoveryReceiver = new ReplicaDataReceiver(failedNode.getNodeId());
+            
+            // 执行恢复过程
+            CountDownLatch latch = new CountDownLatch(1);
+            
+            // 写入数据到编码器
+            recoveryEncoder.put(originalData);
+            recoveryEncoder.complete();
+            
+            // 获取编码后的数据流
+            UnicastProcessor<byte[]> recoveryFlux = recoveryEncoder.data()[0];
+            
+            recoveryFlux.subscribe(
+                chunkData -> {
+                    // 接收数据块
+                    recoveryReceiver.receiveData(chunkData);
+                    
+                    // 写入到恢复的节点
+                    try {
+                        String chunkKey = objectKey + "_chunk_" + (recoveryReceiver.getReceivedPackages().size() - 1);
+                        System.out.println("写入恢复数据块: " + chunkKey + ", 大小: " + chunkData.length + " bytes");
+                        failedNode.writeObjectAsync(failedNode.getNodeId(), poolId, chunkKey, chunkData)
+                            .thenAccept(success -> {
+                                if (success) {
+                                    System.out.println("✓ 恢复节点写入数据块成功: " + chunkKey);
+                                } else {
+                                    System.err.println("✗ 恢复节点写入数据块失败: " + chunkKey);
+                                }
+                            })
+                            .exceptionally(throwable -> {
+                                System.err.println("✗ 恢复节点写入数据块异常: " + throwable.getMessage());
+                                return null;
+                            });
+                    } catch (Exception e) {
+                        System.err.println("恢复节点写入数据块异常: " + e.getMessage());
+                    }
+                },
+                error -> {
+                    System.err.println("恢复数据接收失败: " + error.getMessage());
+                    latch.countDown();
+                },
+                () -> {
+                    System.out.println("恢复数据接收完成");
+                    latch.countDown();
+                }
+            );
+            
+            // 等待恢复完成
+            boolean completed = latch.await(30, TimeUnit.SECONDS);
+            
+            if (!completed) {
+                System.err.println("恢复超时");
+                return false;
+            }
+            
+            // 验证恢复结果
+            if (recoveryReceiver.isHealthy() && recoveryReceiver.getData().length == originalData.length) {
+                replicaInfo.updateReplicaStatus(failedNode.getNodeId(), ReplicaStatus.ACTIVE);
+                System.out.println("✓ 副本修复成功: " + objectKey + " -> " + failedNode.getNodeId());
+                return true;
+            } else {
+                replicaInfo.updateReplicaStatus(failedNode.getNodeId(), ReplicaStatus.FAILED);
+                System.err.println("✗ 副本修复失败: " + objectKey + " -> " + failedNode.getNodeId());
+                System.err.println("期望数据大小: " + originalData.length + ", 实际数据大小: " + recoveryReceiver.getData().length);
+                return false;
+            }
+            
+        } catch (Exception e) {
+            System.err.println("分块恢复过程中发生异常: " + e.getMessage());
+            e.printStackTrace();
+            replicaInfo.updateReplicaStatus(failedNode.getNodeId(), ReplicaStatus.FAILED);
+            return false;
+        }
     }
     
     /**
@@ -497,6 +740,159 @@ public class ReplicationStrategy {
                                "writeConsistency=%s, readConsistency=%s, activeReplicas=%d/%d, healthRate=%.2f%%}",
                                totalObjects, replicationFactor, writeConsistencyLevel, readConsistencyLevel,
                                activeReplicas, totalReplicas, replicaHealthRate * 100);
+        }
+    }
+
+    /**
+     * 基于地理位置选择节点
+     */
+    private List<StorageNodeAdapter> selectGeographicNodes(List<StorageNodeAdapter> nodes, int count) {
+        // 简单实现：按节点ID排序，模拟地理位置分布
+        return nodes.stream()
+            .sorted(Comparator.comparing(StorageNodeAdapter::getNodeId))
+            .limit(count)
+            .collect(Collectors.toList());
+    }
+
+    /**
+     * 副本编码器 - 支持数据分块处理
+     */
+    public static class ReplicaEncoder {
+        private UnicastProcessor<byte[]>[] dataFluxes;
+        private byte[] srcBytes;
+        private int index = 0;
+        private int packageSize;
+        private long size = 0L;
+
+        @SuppressWarnings("unchecked")
+        public ReplicaEncoder(int k, int m, int packageSize) {
+            this.packageSize = packageSize;
+            this.dataFluxes = new UnicastProcessor[k + m];
+
+            for (int i = 0; i < k + m; i++) {
+                dataFluxes[i] = UnicastProcessor.create();
+            }
+
+            srcBytes = new byte[packageSize];
+            System.out.println("创建副本编码器，分块大小: " + packageSize + " bytes");
+        }
+
+        public void put(byte[] bytes) {
+            size += bytes.length;
+            int i = 0;
+
+            while (i < bytes.length) {
+                int copyLen = Math.min(bytes.length - i, srcBytes.length - index);
+                System.arraycopy(bytes, i, srcBytes, index, copyLen);
+                index += copyLen;
+                i += copyLen;
+
+                // 分块满了，立即写入所有副本
+                if (index == srcBytes.length) {
+                    flush();
+                }
+            }
+        }
+
+        protected void flush() {
+            System.out.println("Flush 分块数据，大小: " + index + " bytes");
+
+            // 将完整分块同时写入所有副本
+            for (int i = 0; i < dataFluxes.length; i++) {
+                byte[] packageData = new byte[index];
+                System.arraycopy(srcBytes, 0, packageData, 0, index);
+                dataFluxes[i].onNext(packageData);
+                System.out.println("  发送到副本 " + i + ": " + packageData.length + " bytes");
+            }
+
+            index = 0;
+            srcBytes = new byte[packageSize];
+        }
+
+        public void complete() {
+            if (index != 0) {
+                lastFlush();
+            }
+
+            for (UnicastProcessor<byte[]> data : dataFluxes) {
+                data.onComplete();
+            }
+
+            System.out.println("编码完成，总数据大小: " + size + " bytes");
+        }
+
+        private void lastFlush() {
+            System.out.println("Flush 最后分块数据，大小: " + index + " bytes");
+
+            byte[] bytes = new byte[index];
+            System.arraycopy(srcBytes, 0, bytes, 0, index);
+
+            for (int i = 0; i < dataFluxes.length; i++) {
+                dataFluxes[i].onNext(bytes);
+                System.out.println("  发送到副本 " + i + ": " + bytes.length + " bytes");
+            }
+
+            index = 0;
+        }
+
+        public UnicastProcessor<byte[]>[] data() {
+            return dataFluxes;
+        }
+    }
+
+    /**
+     * 副本数据接收器
+     */
+    public static class ReplicaDataReceiver {
+        private final String nodeId;
+        private final ByteArrayOutputStream dataBuffer;
+        private final List<byte[]> receivedPackages;
+        private boolean isHealthy = true;
+
+        public ReplicaDataReceiver(String nodeId) {
+            this.nodeId = nodeId;
+            this.dataBuffer = new ByteArrayOutputStream();
+            this.receivedPackages = new ArrayList<>();
+        }
+
+        public void receiveData(byte[] data) {
+            if (!isHealthy) {
+                System.out.println("副本节点 " + nodeId + " 故障，无法接收数据");
+                return;
+            }
+
+            try {
+                dataBuffer.write(data);
+                receivedPackages.add(data);
+                System.out.println("副本节点 " + nodeId + " 接收数据包，大小: " + data.length + " bytes");
+            } catch (IOException e) {
+                System.err.println("副本节点 " + nodeId + " 写入数据失败: " + e.getMessage());
+            }
+        }
+
+        public byte[] getData() {
+            return dataBuffer.toByteArray();
+        }
+
+        public List<byte[]> getReceivedPackages() {
+            return receivedPackages;
+        }
+
+        public boolean isHealthy() {
+            return isHealthy;
+        }
+
+        public void setHealthy(boolean healthy) {
+            this.isHealthy = healthy;
+        }
+
+        public String getNodeId() {
+            return nodeId;
+        }
+
+        public void reset() {
+            dataBuffer.reset();
+            receivedPackages.clear();
         }
     }
 }
