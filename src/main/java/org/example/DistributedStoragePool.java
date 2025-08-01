@@ -96,7 +96,7 @@ public class DistributedStoragePool implements StoragePool {
                 System.out.println("分布式池映射更新: " + objectKey + " -> " + targetNode.getNodeId());
                 
                 // 执行多副本复制
-                executeReplication(objectKey, data, targetNode);
+                executeReplication(objectKey, data);
             }
 
             return success;
@@ -109,11 +109,11 @@ public class DistributedStoragePool implements StoragePool {
     /**
      * 执行多副本复制
      */
-    private void executeReplication(String objectKey, byte[] data, StorageNodeAdapter primaryNode) {
+    private void executeReplication(String objectKey, byte[] data) {
         try {
-            // 使用复制策略进行多副本复制
+            // 使用复制策略进行多副本复制 - 所有副本都是等价的
             CompletableFuture<ReplicationStrategy.ReplicationResult> replicationFuture = 
-                replicationStrategy.replicate(objectKey, data, primaryNode, clusterManager, poolId);
+                replicationStrategy.replicate(objectKey, data, clusterManager, poolId);
             
             replicationFuture.thenAccept(result -> {
                 if (result.isSuccess()) {

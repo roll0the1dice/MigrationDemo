@@ -70,20 +70,15 @@ public class ReplicationStrategy {
         @Getter
         private final String objectKey;
         @Getter
-        private final String primaryNodeId;
         private final List<String> replicaNodeIds;
-        private final long creationTime;
         private final Map<String, ReplicaStatus> replicaStatus;
         
-        public ReplicaInfo(String objectKey, String primaryNodeId, List<String> replicaNodeIds) {
+        public ReplicaInfo(String objectKey, List<String> replicaNodeIds) {
             this.objectKey = objectKey;
-            this.primaryNodeId = primaryNodeId;
             this.replicaNodeIds = new ArrayList<>(replicaNodeIds);
-            this.creationTime = System.currentTimeMillis();
             this.replicaStatus = new ConcurrentHashMap<>();
             
             // 初始化副本状态
-            this.replicaStatus.put(primaryNodeId, ReplicaStatus.ACTIVE);
             for (String replicaNodeId : replicaNodeIds) {
                 this.replicaStatus.put(replicaNodeId, ReplicaStatus.ACTIVE);
             }
@@ -177,122 +172,94 @@ public class ReplicationStrategy {
     }
     
     /**
-     * 执行复制操作
+     * 执行复制操作 - 使用一致性哈希选择多个副本节点
      */
     public CompletableFuture<ReplicationResult> replicate(String objectKey, byte[] data,
-                                                         StorageNodeAdapter primaryNode,
-                          ClusterManager clusterManager, String poolId) {
+                                                         ClusterManager clusterManager, String poolId) {
         long startTime = System.currentTimeMillis();
         
         return CompletableFuture.supplyAsync(() -> {
             try {
                 // 1. 获取所有健康节点
                 List<StorageNodeAdapter> allHealthyNodes = clusterManager.getHealthyNodes();
-//                System.out.println("可用健康节点: " + allHealthyNodes.stream()
-//                    .map(StorageNodeAdapter::getNodeId)
-//                    .collect(Collectors.joining(", ")));
                 
-                // 2. 选择副本节点（排除主节点）
-                List<StorageNodeAdapter> replicaNodes = new ArrayList<>();
-                List<StorageNodeAdapter> availableNodes = allHealthyNodes.stream()
-                    .filter(node -> !node.getNodeId().equals(primaryNode.getNodeId()))
-                    .collect(Collectors.toList());
-                
-//                System.out.println("可用副本节点: " + availableNodes.stream()
-//                    .map(StorageNodeAdapter::getNodeId)
-//                    .collect(Collectors.joining(", ")));
-                
-                // 3. 选择指定数量的副本节点
-                List<StorageNodeAdapter> excludedNodes = new ArrayList<>();
-                excludedNodes.add(primaryNode);
-                int replicaCount = Math.min(replicationFactor - 1, availableNodes.size() - 1);
-                for (int i = 0; i < replicaCount; i++) {
-                    StorageNodeAdapter node = clusterManager.selectNodeForMigration(
-                            objectKey + "_replica_" + i, poolId, excludedNodes);
-                    
-                    // 检查返回的节点是否为null
-                    if (node != null && !excludedNodes.contains(node)) {
-                        excludedNodes.add(node);
-                        replicaNodes.add(node);
-                    } else {
-                        System.err.println("警告: selectNodeForMigration返回null，跳过此副本");
-                        // 如果返回null，从可用节点中选择一个作为备选
-                        for (int j = i; j != i - 1; j++) {
-                            j = (j + 1) % availableNodes.size();
-                            StorageNodeAdapter fallbackNode = availableNodes.get(j);
-                            if (fallbackNode != null && !excludedNodes.contains(fallbackNode)) {
-                                excludedNodes.add(fallbackNode);
-                                replicaNodes.add(fallbackNode);
-                                System.out.println("使用备选节点: " + fallbackNode.getNodeId());
-                                break;
-                            }
-                        }
-                    }
+                if (allHealthyNodes.isEmpty()) {
+                    System.err.println("错误: 没有可用的健康节点进行复制");
+                    return new ReplicationResult(false, 0, 0, new ArrayList<>(), 
+                                               System.currentTimeMillis() - startTime);
                 }
                 
-                System.out.println("选择的副本节点: " + replicaNodes.stream()
+                // 2. 使用一致性哈希选择多个副本节点
+                LoadBalancer loadBalancer = clusterManager.getLoadBalancer();
+                List<StorageNodeAdapter> replicaNodes = loadBalancer.selectMultipleNodes(
+                    allHealthyNodes, objectKey, poolId, replicationFactor);
+                
+                if (replicaNodes.isEmpty()) {
+                    System.err.println("错误: 无法选择副本节点");
+                    return new ReplicationResult(false, 0, 0, new ArrayList<>(), 
+                                               System.currentTimeMillis() - startTime);
+                }
+                
+                System.out.println("一致性哈希选择的副本节点: " + replicaNodes.stream()
                     .map(StorageNodeAdapter::getNodeId)
                     .collect(Collectors.joining(", ")));
                 
-                // 4. 创建副本信息
+                // 3. 创建副本信息 - 所有节点都是副本
                 List<String> replicaNodeIds = replicaNodes.stream()
                     .map(StorageNodeAdapter::getNodeId)
                     .collect(Collectors.toList());
-                ReplicaInfo replicaInfo = new ReplicaInfo(objectKey, primaryNode.getNodeId(), replicaNodeIds);
+                ReplicaInfo replicaInfo = new ReplicaInfo(objectKey, replicaNodeIds);
                 replicaInfoMap.put(objectKey, replicaInfo);
                 
-                // 5. 执行复制
+                // 4. 执行复制 - 所有副本同时写入
                 List<CompletableFuture<Boolean>> replicationFutures = new ArrayList<>();
                 
-                // 主副本写入
-                replicationFutures.add(writeToNode(primaryNode, objectKey, data, poolId, true));
-
-                // 副本写入
                 for (StorageNodeAdapter replicaNode : replicaNodes) {
-                    replicationFutures.add(writeToNode(replicaNode, objectKey, data, poolId, false));
+                    replicationFutures.add(writeToNode(replicaNode, objectKey, data, poolId));
                 }
                 
-                // 6. 等待复制完成
+                // 5. 等待复制完成
                 CompletableFuture<Void> allReplications = CompletableFuture.allOf(
                     replicationFutures.toArray(new CompletableFuture[0])
                 );
                 
-                // 7. 收集结果
+                // 6. 收集结果
                 List<Boolean> results = replicationFutures.stream()
                     .map(CompletableFuture::join)
                     .collect(Collectors.toList());
                 
-                // 8. 计算成功数量
+                // 7. 计算成功数量
                 int successfulReplicas = (int) results.stream().filter(Boolean::booleanValue).count();
                 int totalReplicas = results.size();
 
-                // 9. 检查一致性要求
+                // 8. 检查一致性要求
                 boolean success = checkConsistency(successfulReplicas, totalReplicas, writeConsistencyLevel);
                 
-                // 10. 更新副本状态
-                updateReplicaStatus(replicaInfo, results, replicaNodes, primaryNode);
+                // 9. 更新副本状态
+                updateReplicaStatus(replicaInfo, results, replicaNodes);
                 
                 long replicationTime = System.currentTimeMillis() - startTime;
                 
-                // 11. 收集失败的节点
+                // 10. 收集失败的节点
                 List<String> failedNodes = new ArrayList<>();
-                if (!results.get(0)) { // 主副本失败
-                    failedNodes.add(primaryNode.getNodeId());
-                }
-                for (int i = 0; i < replicaNodes.size(); i++) {
-                    if (!results.get(i + 1)) {
+                for (int i = 0; i < results.size(); i++) {
+                    if (!results.get(i)) {
                         failedNodes.add(replicaNodes.get(i).getNodeId());
                     }
                 }
                 
-                return new ReplicationResult(success, successfulReplicas, totalReplicas, failedNodes, replicationTime);
+                System.out.println("复制完成 - 成功: " + success + 
+                                 ", 成功副本数: " + successfulReplicas + "/" + totalReplicas +
+                                 ", 耗时: " + replicationTime + "ms");
+                
+                return new ReplicationResult(success, successfulReplicas, totalReplicas, 
+                                           failedNodes, replicationTime);
                 
             } catch (Exception e) {
-                System.err.println("复制操作失败: " + objectKey + ", 错误: " + e.getMessage());
+                System.err.println("复制过程中发生异常: " + e.getMessage());
                 e.printStackTrace();
-                long replicationTime = System.currentTimeMillis() - startTime;
-                return new ReplicationResult(false, 0, replicationFactor, 
-                                           Arrays.asList(primaryNode.getNodeId()), replicationTime);
+                return new ReplicationResult(false, 0, 0, new ArrayList<>(), 
+                                           System.currentTimeMillis() - startTime);
             }
         });
     }
@@ -301,16 +268,15 @@ public class ReplicationStrategy {
      * 写入到指定节点
      */
     private CompletableFuture<Boolean> writeToNode(StorageNodeAdapter node, String objectKey, 
-                                                  byte[] data, String poolId, boolean isPrimary) {
+                                                  byte[] data, String poolId) {
         try {
-            String targetKey = isPrimary ? objectKey : objectKey + "_replica_" + node.getNodeId();
+            String targetKey = objectKey + "_replica_" + node.getNodeId();
             
             // 使用StorageNodeAdapter的writeObjectAsync方法
             return node.writeObjectAsync(node.getNodeId(), poolId, targetKey, data)
                 .thenApply(success -> {
                     if (success) {
-                        System.out.println("✓ 复制成功: " + targetKey + " -> " + node.getNodeId() + 
-                                         (isPrimary ? " (主副本)" : " (副本)"));
+                        System.out.println("✓ 复制成功: " + targetKey + " -> " + node.getNodeId());
                     } else {
                         System.err.println("✗ 复制失败: " + targetKey + " -> " + node.getNodeId());
                     }
@@ -346,21 +312,17 @@ public class ReplicationStrategy {
      * 更新副本状态
      */
     private void updateReplicaStatus(ReplicaInfo replicaInfo, List<Boolean> results, 
-                                   List<StorageNodeAdapter> replicaNodes, StorageNodeAdapter primaryNode) {
-        // 更新主副本状态
-        replicaInfo.updateReplicaStatus(primaryNode.getNodeId(), 
-            results.get(0) ? ReplicaStatus.ACTIVE : ReplicaStatus.FAILED);
-        
+                                   List<StorageNodeAdapter> replicaNodes) {
         // 更新副本状态
         for (int i = 0; i < replicaNodes.size(); i++) {
             StorageNodeAdapter replicaNode = replicaNodes.get(i);
-            ReplicaStatus status = results.get(i + 1) ? ReplicaStatus.ACTIVE : ReplicaStatus.FAILED;
+            ReplicaStatus status = results.get(i) ? ReplicaStatus.ACTIVE : ReplicaStatus.FAILED;
             replicaInfo.updateReplicaStatus(replicaNode.getNodeId(), status);
         }
     }
     
     /**
-     * 读取时选择副本
+     * 选择读取副本 - 根据读取一致性级别选择副本
      */
     public List<StorageNodeAdapter> selectReadReplicas(String objectKey, ClusterManager clusterManager) {
         ReplicaInfo replicaInfo = replicaInfoMap.get(objectKey);
@@ -378,11 +340,33 @@ public class ReplicationStrategy {
             }
         }
         
-        return availableNodes;
+        if (availableNodes.isEmpty()) {
+            return Collections.emptyList();
+        }
+        
+        // 根据读取一致性级别选择副本数量
+        int requiredReplicas;
+        switch (readConsistencyLevel) {
+            case ONE:
+                requiredReplicas = 1;
+                break;
+            case QUORUM:
+                requiredReplicas = (availableNodes.size() / 2) + 1;
+                break;
+            case ALL:
+                requiredReplicas = availableNodes.size();
+                break;
+            default:
+                requiredReplicas = 1;
+        }
+        
+        // 随机选择指定数量的副本
+        Collections.shuffle(availableNodes);
+        return availableNodes.subList(0, Math.min(requiredReplicas, availableNodes.size()));
     }
     
     /**
-     * 修复副本
+     * 修复副本 - 从任意活跃副本修复
      */
     public CompletableFuture<Boolean> repairReplica(String objectKey, StorageNodeAdapter failedNode,
                                                    ClusterManager clusterManager, String poolId) {
@@ -397,7 +381,11 @@ public class ReplicationStrategy {
             return CompletableFuture.completedFuture(false);
         }
         
+        // 随机选择一个活跃副本作为源
+        Collections.shuffle(activeReplicas);
         StorageNodeAdapter sourceNode = activeReplicas.get(0);
+        
+        System.out.println("从副本 " + sourceNode.getNodeId() + " 修复副本 " + failedNode.getNodeId());
         
         // 使用StorageNodeAdapter的异步方法进行修复
         return sourceNode.readObjectAsync(sourceNode.getNodeId(), poolId, objectKey)

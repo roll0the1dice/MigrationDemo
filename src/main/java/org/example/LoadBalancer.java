@@ -134,6 +134,102 @@ public class LoadBalancer {
     }
 
     /**
+     * 使用一致性哈希选择多个副本节点
+     * @param nodes 可用节点集合
+     * @param objectKey 对象键
+     * @param targetPoolId 目标存储池ID
+     * @param replicaCount 需要的副本数量
+     * @return 选择的副本节点列表
+     */
+    public List<StorageNodeAdapter> selectMultipleNodes(Collection<StorageNodeAdapter> nodes, 
+                                                       String objectKey, String targetPoolId, int replicaCount) {
+        // 过滤出健康的节点
+        List<StorageNodeAdapter> healthyNodes = nodes.stream()
+            .filter(node -> node.isHealthy() && node.hasPool(targetPoolId))
+            .collect(Collectors.toList());
+
+        if (healthyNodes.isEmpty()) {
+            System.err.println("错误: 没有可用的健康节点");
+            return Collections.emptyList();
+        }
+
+        // 更新哈希环
+        updateHashRing(healthyNodes);
+        
+        // 使用一致性哈希选择多个副本节点
+        return selectMultipleNodesByConsistentHash(objectKey, replicaCount);
+    }
+
+    /**
+     * 使用一致性哈希选择多个副本节点
+     */
+    private List<StorageNodeAdapter> selectMultipleNodesByConsistentHash(String objectKey, int replicaCount) {
+        List<StorageNodeAdapter> selectedNodes = new ArrayList<>();
+        Set<String> selectedNodeIds = new HashSet<>();
+        
+        // 检查哈希环是否为空
+        if (hashRing.isEmpty()) {
+            System.err.println("错误: 哈希环为空，无法选择节点");
+            return selectedNodes;
+        }
+        
+        int hash = hash(objectKey);
+        
+        // 从对象哈希值开始，顺时针选择节点
+        Map.Entry<Integer, StorageNodeAdapter> entry = hashRing.ceilingEntry(hash);
+        if (entry == null) {
+            entry = hashRing.firstEntry();
+        }
+        
+        // 选择第一个节点
+        StorageNodeAdapter firstNode = entry.getValue();
+        selectedNodes.add(firstNode);
+        selectedNodeIds.add(firstNode.getNodeId());
+        
+        // 继续选择后续节点
+        Iterator<Map.Entry<Integer, StorageNodeAdapter>> iterator = hashRing.entrySet().iterator();
+        
+        // 找到第一个节点的位置
+        while (iterator.hasNext()) {
+            Map.Entry<Integer, StorageNodeAdapter> currentEntry = iterator.next();
+            if (currentEntry.getValue().getNodeId().equals(firstNode.getNodeId())) {
+                break;
+            }
+        }
+        
+        // 继续选择后续节点
+        while (selectedNodes.size() < replicaCount && iterator.hasNext()) {
+            Map.Entry<Integer, StorageNodeAdapter> currentEntry = iterator.next();
+            StorageNodeAdapter node = currentEntry.getValue();
+            
+            if (!selectedNodeIds.contains(node.getNodeId())) {
+                selectedNodes.add(node);
+                selectedNodeIds.add(node.getNodeId());
+            }
+        }
+        
+        // 如果还需要更多节点，从头开始选择
+        if (selectedNodes.size() < replicaCount) {
+            iterator = hashRing.entrySet().iterator();
+            while (selectedNodes.size() < replicaCount && iterator.hasNext()) {
+                Map.Entry<Integer, StorageNodeAdapter> currentEntry = iterator.next();
+                StorageNodeAdapter node = currentEntry.getValue();
+                
+                if (!selectedNodeIds.contains(node.getNodeId())) {
+                    selectedNodes.add(node);
+                    selectedNodeIds.add(node.getNodeId());
+                }
+            }
+        }
+        
+        System.out.println("一致性哈希选择 " + selectedNodes.size() + " 个副本节点: " + 
+                          selectedNodes.stream().map(StorageNodeAdapter::getNodeId).collect(Collectors.joining(", ")) +
+                          " (对象: " + objectKey + ", 哈希: " + hash + ")");
+        
+        return selectedNodes;
+    }
+
+    /**
      * 计算哈希值 - 使用FNV-1a哈希算法
      */
     private int hash(String key) {
